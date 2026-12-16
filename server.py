@@ -1,10 +1,17 @@
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import urlparse
+import hmac
 import json
 import os
+import re
 from datetime import datetime
 
 PORT = int(os.environ.get("PORT", "3000"))
+
+# Write protection. If MENU_ADMIN_TOKEN is set, every write to /overlay-map/* and
+# /screens/* (prices, menu-state) must send "Authorization: Bearer <token>". Unset = open (local dev).
+ADMIN_TOKEN = os.environ.get("MENU_ADMIN_TOKEN", "")
+HISTORY_KEEP = int(os.environ.get("MENU_HISTORY_KEEP", "20"))
 
 # On Render free tier there is no persistent disk, so we store in /tmp
 # which survives the process lifetime but resets on redeploy/spin-down.
@@ -271,8 +278,40 @@ def write_toast_queue(queue: list):
 
 
 
+def safe_id(value: str) -> str:
+    """Screen/version ids become file names, so allow only a safe character set."""
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", value or "") or value.startswith("."):
+        raise ValueError("Invalid id")
+    return value
+
 def overlay_map_path(screen_id: str) -> str:
-    return os.path.join(OVERLAY_MAPS_DIR, f"{screen_id}.json")
+    return os.path.join(OVERLAY_MAPS_DIR, f"{safe_id(screen_id)}.json")
+
+def history_dir(screen_id: str) -> str:
+    return os.path.join(OVERLAY_MAPS_DIR, "history", safe_id(screen_id))
+
+def list_history(screen_id: str) -> list:
+    d = history_dir(screen_id)
+    if not os.path.isdir(d):
+        return []
+    out = []
+    for name in sorted(os.listdir(d), reverse=True):
+        if name.endswith(".json"):
+            try:
+                with open(os.path.join(d, name), "r", encoding="utf-8") as f:
+                    m = json.load(f)
+                out.append({"version": name[:-5], "itemCount": len(m.get("items", [])),
+                            "savedAt": m.get("meta", {}).get("updatedAt")})
+            except Exception:
+                pass
+    return out
+
+def read_history(screen_id: str, version: str):
+    p = os.path.join(history_dir(screen_id), safe_id(version) + ".json")
+    if not os.path.exists(p):
+        return None
+    with open(p, "r", encoding="utf-8") as f:
+        return json.load(f)
 
 def read_overlay_map(screen_id: str) -> dict:
     path = overlay_map_path(screen_id)
@@ -282,9 +321,73 @@ def read_overlay_map(screen_id: str) -> dict:
         return json.load(f)
 
 def write_overlay_map(screen_id: str, data: dict):
+    """Save a map atomically, snapshotting the previous one so it can be restored."""
     os.makedirs(OVERLAY_MAPS_DIR, exist_ok=True)
-    with open(overlay_map_path(screen_id), "w", encoding="utf-8") as f:
+    path = overlay_map_path(screen_id)
+    data.setdefault("canvas", {"width": 1080, "height": 1780})
+    data["meta"] = {"updatedAt": now_iso()}
+    if os.path.exists(path):
+        hd = history_dir(screen_id)
+        os.makedirs(hd, exist_ok=True)
+        stamp = datetime.utcnow().strftime("%Y%m%dT%H%M%S%fZ")
+        with open(path, "r", encoding="utf-8") as src, open(os.path.join(hd, stamp + ".json"), "w", encoding="utf-8") as dst:
+            dst.write(src.read())
+        for old in sorted(os.listdir(hd), reverse=True)[HISTORY_KEEP:]:
+            os.remove(os.path.join(hd, old))
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
+    os.replace(tmp, path)
+
+
+def apply_ops(data: dict, ops: list) -> dict:
+    """Batch layout edits (same vocabulary as the editor's window.overlayEditor.apply)."""
+    items = data.setdefault("items", [])
+    W = data.get("canvas", {}).get("width", 1080)
+    H = data.get("canvas", {}).get("height", 1780)
+    by_id = lambda i: next((x for x in items if x.get("id") == i), None)
+    for o in ops:
+        kind = o.get("op")
+        ids = o.get("ids") or ([o["id"]] if o.get("id") else [])
+        its = [x for x in (by_id(i) for i in ids) if x]
+        if kind == "move":
+            for i in its:
+                i["x"] += o.get("dx", 0); i["y"] += o.get("dy", 0)
+        elif kind == "set":
+            for i in its:
+                for k in ("x", "y", "fontSize", "label", "size"):
+                    if k in o:
+                        i[k] = o[k]
+        elif kind == "align" and len(its) > 1:
+            k = "x" if o.get("axis") == "x" else "y"
+            v = round(sum(i[k] for i in its) / len(its))
+            for i in its:
+                i[k] = v
+        elif kind == "distribute" and len(its) > 2:
+            k = "x" if o.get("axis") == "x" else "y"
+            srt = sorted(its, key=lambda i: i[k])
+            a, b = srt[0][k], srt[-1][k]
+            for n, i in enumerate(srt):
+                i[k] = round(a + (b - a) * n / (len(srt) - 1))
+        elif kind == "delete":
+            items[:] = [x for x in items if x.get("id") not in ids]
+        elif kind == "add":
+            it = o.get("item") or {}
+            if not it.get("id") or by_id(it["id"]):
+                raise ValueError("add: missing or duplicate item id")
+            items.append({"label": it["id"], "x": W // 2, "y": H // 2, "fontSize": 23, **it})
+        elif kind == "duplicate":
+            for i in its:
+                n = 2
+                while by_id(f"{i['id']}_{n}"):
+                    n += 1
+                items.append({**i, "id": f"{i['id']}_{n}", "label": i.get("label", "") + " copy", "x": i["x"] + 20, "y": i["y"] + 20})
+        else:
+            raise ValueError(f"Unknown or incomplete op: {kind!r}")
+    for i in items:
+        i["x"] = int(max(0, min(W, round(i["x"]))))
+        i["y"] = int(max(0, min(H, round(i["y"]))))
+    return data
 
 
 def clean_prices(payload):
@@ -319,10 +422,20 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
         self.end_headers()
         self.wfile.write(body)
+
+    def _require_admin(self):
+        """True if the request may write layouts. Sends 401 and returns False otherwise."""
+        if not ADMIN_TOKEN:
+            return True
+        supplied = self.headers.get("Authorization", "")
+        if hmac.compare_digest(supplied, "Bearer " + ADMIN_TOKEN):
+            return True
+        self._send_json(401, {"error": "Unauthorized — send Authorization: Bearer <token>"})
+        return False
 
     def _read_json_body(self):
         length = int(self.headers.get("Content-Length", "0"))
@@ -381,6 +494,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send_json(404, {"error": "Overlay map not found. Upload via POST first."})
             return self._send_json(200, data)
 
+        # Layout history — GET /overlay-map/:screenId/history[/:version]
+        if len(parts) in (3, 4) and parts[0] == "overlay-map" and parts[2] == "history":
+            try:
+                if len(parts) == 3:
+                    return self._send_json(200, {"screenId": parts[1], "versions": list_history(parts[1])})
+                snap = read_history(parts[1], parts[3])
+            except ValueError as e:
+                return self._send_json(400, {"error": str(e)})
+            if snap is None:
+                return self._send_json(404, {"error": "Version not found"})
+            return self._send_json(200, snap)
+
         # Toast webhook — fetch pending updates
         if path == "/webhook/toast/pending":
             secret = self.headers.get("X-Toast-Secret", "")
@@ -395,6 +520,10 @@ class Handler(BaseHTTPRequestHandler):
             store = read_store()
             path = urlparse(self.path).path
             parts = [p for p in path.split("/") if p]
+
+            # All layout/price writes require the admin token (when one is configured)
+            if parts and parts[0] in ("overlay-map", "screens") and not self._require_admin():
+                return
 
             if len(parts) == 3 and parts[0] == "screens" and parts[2] == "prices":
                 screen_id = parts[1]
@@ -441,6 +570,26 @@ class Handler(BaseHTTPRequestHandler):
                         "meta": screen.get("meta", {})
                     }
                 })
+
+            # Overlay map — POST /overlay-map/:screenId/ops  {"ops":[{op:"align",...}]}  (agent-friendly batch edit)
+            if len(parts) == 3 and parts[0] == "overlay-map" and parts[2] == "ops":
+                data = read_overlay_map(parts[1])
+                if data is None:
+                    return self._send_json(404, {"error": "Overlay map not found"})
+                payload = self._read_json_body()
+                if not isinstance(payload.get("ops"), list):
+                    raise ValueError("Body must be {\"ops\": [...]}")
+                data = apply_ops(data, payload["ops"])
+                write_overlay_map(parts[1], data)
+                return self._send_json(200, {"ok": True, "screenId": parts[1], "itemCount": len(data["items"]), "items": data["items"]})
+
+            # Overlay map — POST /overlay-map/:screenId/restore/:version
+            if len(parts) == 4 and parts[0] == "overlay-map" and parts[2] == "restore":
+                snap = read_history(parts[1], parts[3])
+                if snap is None:
+                    return self._send_json(404, {"error": "Version not found"})
+                write_overlay_map(parts[1], snap)
+                return self._send_json(200, {"ok": True, "screenId": parts[1], "restored": parts[3]})
 
             # Overlay map — POST /overlay-map/:screenId (upload full map)
             if len(parts) == 2 and parts[0] == "overlay-map":
@@ -514,11 +663,16 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             return self._send_json(500, {"error": str(e)})
 
+    def do_PATCH(self):
+        return self.do_POST()
+
     def do_PUT(self):
         try:
             store = read_store()
             path = urlparse(self.path).path
             parts = [p for p in path.split("/") if p]
+            if parts and parts[0] == "screens" and not self._require_admin():
+                return
 
             if len(parts) == 3 and parts[0] == "screens" and parts[2] == "prices":
                 screen_id = parts[1]
@@ -547,6 +701,8 @@ class Handler(BaseHTTPRequestHandler):
             store = read_store()
             path = urlparse(self.path).path
             parts = [p for p in path.split("/") if p]
+            if parts and parts[0] in ("screens", "overlay-map") and not self._require_admin():
+                return
 
             if len(parts) == 4 and parts[0] == "screens" and parts[2] == "prices":
                 screen_id = parts[1]
@@ -576,3 +732,4 @@ if __name__ == "__main__":
     server = HTTPServer(("0.0.0.0", PORT), Handler)
     print(f"Python menu backend listening on http://0.0.0.0:{PORT}")
     server.serve_forever()
+
